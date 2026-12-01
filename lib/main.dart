@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -7,6 +8,18 @@ void main() {
   runApp(const MyApp());
 }
 
+final navigatorKey = GlobalKey<NavigatorState>();
+
+// Client HTTP compatible Flutter Web
+final http.Client httpClient = http.Client();
+
+// Utilise API_HOST si passé via --dart-define, sinon 192.168.56.1 par défaut
+const String apiHost = String.fromEnvironment(
+  'API_HOST',
+  defaultValue: '192.168.56.1',
+);
+const String baseUrl = 'https://$apiHost/tp1_api';
+
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
 
@@ -14,16 +27,65 @@ class MyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'TP1 - REST API Injection',
+      navigatorKey: navigatorKey,
       home: const LoginPage(),
     );
   }
+}
+
+Future<void> forceLogout({String? message}) async {
+  final prefs = await SharedPreferences.getInstance();
+  final token = prefs.getString('token') ?? '';
+
+  if (token.isNotEmpty) {
+    try {
+      await httpClient.post(
+        Uri.parse('$baseUrl/logout.php'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+    } catch (e) {}
+  }
+
+  await prefs.clear();
+  navigatorKey.currentState?.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (context) => LoginPage(infoMessage: message)),
+    (route) => false,
+  );
+}
+
+Future<http.Response?> authenticatedRequest(
+  Uri url, {
+  String method = 'GET',
+}) async {
+  final prefs = await SharedPreferences.getInstance();
+  final token = prefs.getString('token') ?? '';
+
+  http.Response response;
+  final headers = {'Authorization': 'Bearer $token'};
+
+  if (method == 'POST') {
+    response = await httpClient.post(url, headers: headers);
+  } else {
+    response = await httpClient.get(url, headers: headers);
+  }
+
+  if (response.statusCode == 401) {
+    await forceLogout(
+      message: 'Votre session a expiré. Veuillez vous reconnecter.',
+    );
+    return null;
+  }
+
+  return response;
 }
 
 // ----------------------------
 // Écran 0 : Login
 // ----------------------------
 class LoginPage extends StatefulWidget {
-  const LoginPage({super.key});
+  final String? infoMessage;
+
+  const LoginPage({super.key, this.infoMessage});
 
   @override
   State<LoginPage> createState() => _LoginPageState();
@@ -41,10 +103,10 @@ class _LoginPageState extends State<LoginPage> {
       _error = '';
     });
 
-    final url = Uri.parse('http://localhost/tp1_api/login.php');
+    final url = Uri.parse('$baseUrl/login.php');
 
     try {
-      final response = await http.post(
+      final response = await httpClient.post(
         url,
         headers: {'Content-Type': 'application/json'},
         body: jsonEncode({
@@ -59,6 +121,7 @@ class _LoginPageState extends State<LoginPage> {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('token', data['token']);
         await prefs.setString('role', data['role']);
+        await prefs.setString('expires_at', data['expires_at']);
 
         if (!mounted) return;
         Navigator.pushReplacement(
@@ -84,6 +147,29 @@ class _LoginPageState extends State<LoginPage> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
+            if (widget.infoMessage != null) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.orange.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.orange),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.info_outline, color: Colors.orange),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        widget.infoMessage!,
+                        style: const TextStyle(color: Colors.black87),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             TextField(
               controller: _userController,
               decoration: const InputDecoration(
@@ -136,6 +222,42 @@ class _SearchPageState extends State<SearchPage> {
   List<dynamic> _products = [];
   bool _loading = false;
   String? _error;
+  Timer? _expiryTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleAutoLogout();
+  }
+
+  @override
+  void dispose() {
+    _expiryTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _scheduleAutoLogout() async {
+    final prefs = await SharedPreferences.getInstance();
+    final expiresAtStr = prefs.getString('expires_at');
+    if (expiresAtStr == null) return;
+
+    final expiresAt = DateTime.parse(expiresAtStr);
+    final now = DateTime.now();
+    final duration = expiresAt.difference(now);
+
+    if (duration.isNegative) {
+      await forceLogout(
+        message: 'Votre session a expiré. Veuillez vous reconnecter.',
+      );
+      return;
+    }
+
+    _expiryTimer = Timer(duration, () async {
+      await forceLogout(
+        message: 'Votre session a expiré. Veuillez vous reconnecter.',
+      );
+    });
+  }
 
   Future<void> _search() async {
     setState(() {
@@ -144,44 +266,25 @@ class _SearchPageState extends State<SearchPage> {
     });
 
     final term = _controller.text;
-    final url = Uri.parse('http://localhost/tp1_api/search.php?name=$term');
+    final url = Uri.parse('$baseUrl/search.php?name=$term');
 
-    try {
-      final response = await http.get(url);
-      if (response.statusCode == 200) {
-        setState(() {
-          _products = jsonDecode(response.body);
-        });
-      } else {
-        setState(() => _error = 'Erreur serveur: ${response.statusCode}');
-      }
-    } catch (e) {
-      setState(() => _error = 'Erreur: $e');
-    } finally {
+    final response = await authenticatedRequest(url);
+
+    if (response == null) {
       setState(() => _loading = false);
+      return;
     }
+
+    if (response.statusCode == 200) {
+      setState(() {
+        _products = jsonDecode(response.body);
+      });
+    } else {
+      setState(() => _error = 'Erreur serveur: ${response.statusCode}');
+    }
+
+    setState(() => _loading = false);
   }
-
-  Future<void> _logout() async {
-  final prefs = await SharedPreferences.getInstance();
-  final token = prefs.getString('token') ?? '';
-
-  try {
-    await http.post(
-      Uri.parse('http://localhost/tp1_api/logout.php'),
-      headers: {'Authorization': 'Bearer $token'},
-    );
-  } catch (e) {
-    // même si l'appel échoue, on nettoie le local pour ne pas bloquer l'utilisateur
-  }
-
-  await prefs.clear();
-  if (!mounted) return;
-  Navigator.pushReplacement(
-    context,
-    MaterialPageRoute(builder: (context) => const LoginPage()),
-  );
-}
 
   @override
   Widget build(BuildContext context) {
@@ -195,14 +298,16 @@ class _SearchPageState extends State<SearchPage> {
             onPressed: () {
               Navigator.push(
                 context,
-                MaterialPageRoute(builder: (context) => const UpdatePricePage()),
+                MaterialPageRoute(
+                  builder: (context) => const UpdatePricePage(),
+                ),
               );
             },
           ),
           IconButton(
             icon: const Icon(Icons.logout),
             tooltip: 'Déconnexion',
-            onPressed: _logout,
+            onPressed: () => forceLogout(),
           ),
         ],
       ),
@@ -253,7 +358,7 @@ class _SearchPageState extends State<SearchPage> {
 }
 
 // --------------------------------------
-// Écran 2 : Mise à jour du prix (Part 2) — protégé par token
+// Écran 2 : Mise à jour du prix (Part 2)
 // --------------------------------------
 class UpdatePricePage extends StatefulWidget {
   const UpdatePricePage({super.key});
@@ -271,25 +376,21 @@ class _UpdatePricePageState extends State<UpdatePricePage> {
   Future<void> _updatePrice() async {
     setState(() => _loading = true);
 
-    final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('token') ?? '';
-
     final id = _idController.text;
     final price = _priceController.text;
-    final url = Uri.parse(
-        'http://localhost/tp1_api/update_price.php?id=$id&price=$price');
+    final url = Uri.parse('$baseUrl/update_price.php?id=$id&price=$price');
 
-    try {
-      final response = await http.get(
-        url,
-        headers: {'Authorization': 'Bearer $token'},
-      );
-      setState(() => _result = response.body);
-    } catch (e) {
-      setState(() => _result = 'Erreur: $e');
-    } finally {
+    final response = await authenticatedRequest(url);
+
+    if (response == null) {
       setState(() => _loading = false);
+      return;
     }
+
+    setState(() {
+      _result = response.body;
+      _loading = false;
+    });
   }
 
   @override
